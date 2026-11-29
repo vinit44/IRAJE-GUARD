@@ -11,6 +11,9 @@ public static class UserSeeder
     {
         var hasher = new PasswordHasher<AdUser>();
 
+        bool resetPasswords =
+            config.GetValue<bool>("Demo:ResetPasswords");
+
         var accounts = new[]
         {
             (
@@ -31,37 +34,68 @@ public static class UserSeeder
 
         foreach (var account in accounts)
         {
-            bool exists = await db.Users.AnyAsync(
-                u => u.Username == account.Username
-            );
+            var user = await db.Users
+                .FirstOrDefaultAsync(
+                    u => u.Username == account.Username
+                );
 
-            if (exists)
+            if (user != null && !resetPasswords)
+            {
+                Console.WriteLine(
+                    $"Existing account retained: {account.Username}"
+                );
+
                 continue;
+            }
 
             if (string.IsNullOrWhiteSpace(account.Password)
                 || account.Password.Length < 12)
             {
                 throw new InvalidOperationException(
-                    $"Set a demo password of at least 12 characters for {account.Username}"
+                    $"Configure a password of at least 12 characters for {account.Username}"
                 );
             }
 
-            var user = new AdUser
+            if (user == null)
             {
-                Username = account.Username,
-                DisplayName = account.DisplayName,
-                Role = account.Role,
-                DistinguishedName = account.DN
-            };
+                user = new AdUser
+                {
+                    Username = account.Username,
+                    DisplayName = account.DisplayName,
+                    Role = account.Role,
+                    DistinguishedName = account.DN
+                };
 
-            user.PasswordHash = hasher.HashPassword(
-                user,
-                account.Password
-            );
+                user.PasswordHash =
+                    hasher.HashPassword(
+                        user,
+                        account.Password
+                    );
 
-            db.Users.Add(user);
+                db.Users.Add(user);
+
+                Console.WriteLine(
+                    $"Account created: {account.Username}"
+                );
+            }
+            else
+            {
+                user.PasswordHash =
+                    hasher.HashPassword(
+                        user,
+                        account.Password
+                    );
+
+                Console.WriteLine(
+                    $"Password reset successful: {account.Username}"
+                );
+            }
         }
 
         await db.SaveChangesAsync();
+
+        Console.WriteLine(
+            "User seeding completed successfully."
+        );
     }
 }
