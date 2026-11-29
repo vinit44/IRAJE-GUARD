@@ -5,7 +5,7 @@ namespace IrajeGuard;
 
 public static class SessionEndpoints
 {
-    // Allowed enterprise target servers
+    // Allowed simulated target servers
     private static readonly string[] AllowedTargets =
     {
         "prod-mysql-01",
@@ -16,9 +16,9 @@ public static class SessionEndpoints
     public static void MapSessionEndpoints(
         this WebApplication app)
     {
-        // =====================================
+        // =========================================
         // 1. GET AVAILABLE TARGET SERVERS
-        // =====================================
+        // =========================================
 
         app.MapGet("/api/targets", () =>
         {
@@ -26,16 +26,18 @@ public static class SessionEndpoints
         })
         .RequireAuthorization("PamUser");
 
-
-        // =====================================
-        // 2. START A PRIVILEGED SESSION
-        // =====================================
+        // =========================================
+        // 2. START PRIVILEGED SESSION
+        // =========================================
 
         app.MapPost("/api/sessions", async (
             StartSessionRequest request,
             PamDbContext db,
-            ClaimsPrincipal user) =>
+            ClaimsPrincipal user,
+            AuditQueue auditQueue,
+            MonitoringEvents monitor) =>
         {
+            // Validate target server
             if (string.IsNullOrWhiteSpace(request.Target)
                 || !AllowedTargets.Contains(request.Target))
             {
@@ -45,6 +47,7 @@ public static class SessionEndpoints
                 });
             }
 
+            // Validate justification
             if (string.IsNullOrWhiteSpace(request.Reason)
                 || request.Reason.Trim().Length < 5
                 || request.Reason.Length > 500)
@@ -56,6 +59,7 @@ public static class SessionEndpoints
                 });
             }
 
+            // Get authenticated user ID
             int userId = int.Parse(
                 user.FindFirstValue(
                     ClaimTypes.NameIdentifier
@@ -64,6 +68,7 @@ public static class SessionEndpoints
 
             var now = DateTime.UtcNow;
 
+            // Create temporary JIT session
             var session = new PrivilegedSession
             {
                 UserId = userId,
@@ -81,9 +86,24 @@ public static class SessionEndpoints
                 Risk = 0
             };
 
+            // Save session to MySQL
             db.Sessions.Add(session);
 
             await db.SaveChangesAsync();
+
+            // Add asynchronous audit event
+            auditQueue.Enqueue(
+                userId,
+                "SESSION_STARTED",
+                session.Id
+            );
+
+            // Send real-time SignalR update
+            await monitor.SessionChanged(
+                userId,
+                session.Id,
+                session.Status
+            );
 
             return Results.Created(
                 $"/api/sessions/{session.Id}",
@@ -92,10 +112,9 @@ public static class SessionEndpoints
         })
         .RequireAuthorization("PamUser");
 
-
-        // =====================================
-        // 3. GET PRIVILEGED SESSIONS
-        // =====================================
+        // =========================================
+        // 3. GET AUTHORIZED SESSIONS
+        // =========================================
 
         app.MapGet("/api/sessions", async (
             PamDbContext db,
@@ -112,7 +131,7 @@ public static class SessionEndpoints
 
             var query = db.Sessions.AsNoTracking();
 
-            // Developers can only view their own sessions
+            // Developer can only view own sessions
             if (!isAdmin)
             {
                 query = query.Where(
@@ -122,8 +141,10 @@ public static class SessionEndpoints
 
             var now = DateTime.UtcNow;
 
+            // Join sessions with user details
             var sessions = await (
                 from session in query
+
                 join account in db.Users
                 on session.UserId equals account.Id
 
@@ -132,6 +153,7 @@ public static class SessionEndpoints
                 select new
                 {
                     session.Id,
+
                     session.UserId,
 
                     username = account.Username,
@@ -139,8 +161,11 @@ public static class SessionEndpoints
                     displayName = account.DisplayName,
 
                     session.Target,
+
                     session.Reason,
+
                     session.StartedAt,
+
                     session.ExpiresAt,
 
                     Status =
@@ -157,10 +182,9 @@ public static class SessionEndpoints
         })
         .RequireAuthorization("PamUser");
 
-
-        // =====================================
+        // =========================================
         // 4. GET SINGLE SESSION
-        // =====================================
+        // =========================================
 
         app.MapGet("/api/sessions/{id:int}", async (
             int id,
@@ -191,6 +215,7 @@ public static class SessionEndpoints
                 });
             }
 
+            // Return effective expiry status
             if (session.Status == "Active"
                 && session.ExpiresAt <= DateTime.UtcNow)
             {
@@ -201,19 +226,37 @@ public static class SessionEndpoints
         })
         .RequireAuthorization("PamUser");
 
-
-        // =====================================
+        // =========================================
         // 5. TERMINATE SESSION - SUPERADMIN ONLY
-        // =====================================
+        // =========================================
 
         app.MapPost(
             "/api/sessions/{id:int}/terminate",
-            async (int id, PamDbContext db) =>
+            async (
+                int id,
+                PamDbContext db,
+                ClaimsPrincipal user,
+                AuditQueue auditQueue,
+                MonitoringEvents monitor) =>
         {
+            // Find session
+            var session = await db.Sessions
+                .AsNoTracking()
+                .FirstOrDefaultAsync(s =>
+                    s.Id == id
+                );
+
+            if (session == null)
+            {
+                return Results.NotFound(new
+                {
+                    message = "Session not found."
+                });
+            }
+
             var now = DateTime.UtcNow;
 
-            // Atomically update only an active,
-            // non-expired session
+            // Atomically terminate an active session
             int updated = await db.Sessions
                 .Where(s =>
                     s.Id == id &&
@@ -229,23 +272,33 @@ public static class SessionEndpoints
 
             if (updated == 0)
             {
-                bool exists = await db.Sessions
-                    .AnyAsync(s => s.Id == id);
-
-                if (!exists)
-                {
-                    return Results.NotFound(new
-                    {
-                        message = "Session not found."
-                    });
-                }
-
                 return Results.Conflict(new
                 {
                     message =
                         "Session is no longer active."
                 });
             }
+
+            // Get administrator ID
+            int adminId = int.Parse(
+                user.FindFirstValue(
+                    ClaimTypes.NameIdentifier
+                )!
+            );
+
+            // Record administrator action
+            auditQueue.Enqueue(
+                adminId,
+                "SESSION_TERMINATED",
+                id
+            );
+
+            // Notify administrator and session owner
+            await monitor.SessionChanged(
+                session.UserId,
+                id,
+                "Terminated"
+            );
 
             return Results.Ok(new
             {

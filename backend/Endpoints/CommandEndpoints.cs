@@ -8,9 +8,9 @@ public static class CommandEndpoints
     public static void MapCommandEndpoints(
         this WebApplication app)
     {
-        // =====================================
+        // =========================================
         // 1. SUBMIT AND ANALYZE COMMAND
-        // =====================================
+        // =========================================
 
         app.MapPost(
             "/api/sessions/{id:int}/commands",
@@ -18,7 +18,9 @@ public static class CommandEndpoints
                 int id,
                 CommandRequest request,
                 PamDbContext db,
-                ClaimsPrincipal user) =>
+                ClaimsPrincipal user,
+                AuditQueue auditQueue,
+                MonitoringEvents monitor) =>
         {
             // Validate command input
             if (string.IsNullOrWhiteSpace(request.Command)
@@ -38,7 +40,7 @@ public static class CommandEndpoints
                 )!
             );
 
-            // Find the privileged session
+            // Find privileged session
             var session = await db.Sessions
                 .AsNoTracking()
                 .FirstOrDefaultAsync(s =>
@@ -61,7 +63,7 @@ public static class CommandEndpoints
 
             var now = DateTime.UtcNow;
 
-            // Validate session status
+            // Validate status and expiry
             if (session.Status != "Active"
                 || session.ExpiresAt <= now)
             {
@@ -72,33 +74,38 @@ public static class CommandEndpoints
                 });
             }
 
-            // Analyze command using risk engine
+            // Analyze simulated command
             var risk = RiskEngine.Analyze(
                 request.Command,
                 now
             );
 
-            // Begin database transaction
+            // Start database transaction
             await using var transaction =
                 await db.Database.BeginTransactionAsync();
 
-            // Atomically validate and update session risk
+            // Recheck expiry immediately before update
+            var updateTime = DateTime.UtcNow;
+
+            // Atomically validate and update risk
             int updated = await db.Sessions
                 .Where(s =>
                     s.Id == id &&
                     s.UserId == userId &&
                     s.Status == "Active" &&
-                    s.ExpiresAt > now
+                    s.ExpiresAt > updateTime
                 )
                 .ExecuteUpdateAsync(setters =>
                     setters.SetProperty(
                         s => s.Risk,
+
                         s => s.Risk > risk.Score
                             ? s.Risk
                             : risk.Score
                     )
                 );
 
+            // Reject inactive sessions
             if (updated == 0)
             {
                 await transaction.RollbackAsync();
@@ -110,7 +117,7 @@ public static class CommandEndpoints
                 });
             }
 
-            // Create command log
+            // Create command history
             var commandLog = new CommandLog
             {
                 SessionId = id,
@@ -126,14 +133,37 @@ public static class CommandEndpoints
                 CreatedAt = now
             };
 
-            // Persist command history
+            // Save command to MySQL
             db.Commands.Add(commandLog);
 
             await db.SaveChangesAsync();
 
+            // Commit business transaction
             await transaction.CommitAsync();
 
-            // Return risk analysis
+            // Queue command audit event
+            auditQueue.Enqueue(
+                userId,
+                "COMMAND_ANALYZED",
+                id
+            );
+
+            // Queue high-risk audit event
+            if (risk.Score >= 70)
+            {
+                auditQueue.Enqueue(
+                    userId,
+                    "HIGH_RISK_DETECTED",
+                    id
+                );
+            }
+
+            // Send live command and risk notifications
+            await monitor.CommandAnalyzed(
+                commandLog
+            );
+
+            // Return explainable analysis
             return Results.Ok(new
             {
                 message =
@@ -160,10 +190,9 @@ public static class CommandEndpoints
         })
         .RequireAuthorization("PamUser");
 
-
-        // =====================================
-        // 2. GET ALL AUTHORIZED COMMAND LOGS
-        // =====================================
+        // =========================================
+        // 2. GET AUTHORIZED COMMAND HISTORY
+        // =========================================
 
         app.MapGet("/api/commands", async (
             PamDbContext db,
@@ -178,10 +207,9 @@ public static class CommandEndpoints
             bool isAdmin =
                 user.IsInRole("SuperAdmin");
 
-            var query = db.Commands
-                .AsNoTracking();
+            var query = db.Commands.AsNoTracking();
 
-            // Developer sees only own command history
+            // Developer can only view own commands
             if (!isAdmin)
             {
                 query = query.Where(c =>
@@ -198,10 +226,9 @@ public static class CommandEndpoints
         })
         .RequireAuthorization("PamUser");
 
-
-        // =====================================
+        // =========================================
         // 3. GET COMMANDS FOR A SPECIFIC SESSION
-        // =====================================
+        // =========================================
 
         app.MapGet(
             "/api/sessions/{id:int}/commands",
@@ -219,6 +246,7 @@ public static class CommandEndpoints
             bool isAdmin =
                 user.IsInRole("SuperAdmin");
 
+            // Validate session ownership
             var session = await db.Sessions
                 .AsNoTracking()
                 .FirstOrDefaultAsync(s =>
@@ -234,6 +262,7 @@ public static class CommandEndpoints
                 });
             }
 
+            // Retrieve session command history
             var commands = await db.Commands
                 .AsNoTracking()
                 .Where(c => c.SessionId == id)

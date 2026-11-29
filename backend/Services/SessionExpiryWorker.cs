@@ -4,18 +4,32 @@ namespace IrajeGuard;
 
 public class SessionExpiryWorker : BackgroundService
 {
+    // Dependency injection services
     private readonly IServiceScopeFactory _scopeFactory;
 
     private readonly ILogger<SessionExpiryWorker> _logger;
 
+    private readonly AuditQueue _auditQueue;
+
+    private readonly MonitoringEvents _monitor;
+
+    // Constructor
     public SessionExpiryWorker(
         IServiceScopeFactory scopeFactory,
-        ILogger<SessionExpiryWorker> logger)
+        ILogger<SessionExpiryWorker> logger,
+        AuditQueue auditQueue,
+        MonitoringEvents monitor)
     {
         _scopeFactory = scopeFactory;
+
         _logger = logger;
+
+        _auditQueue = auditQueue;
+
+        _monitor = monitor;
     }
 
+    // Background worker execution
     protected override async Task ExecuteAsync(
         CancellationToken stoppingToken)
     {
@@ -27,6 +41,7 @@ public class SessionExpiryWorker : BackgroundService
         {
             try
             {
+                // Create database dependency scope
                 using var scope =
                     _scopeFactory.CreateScope();
 
@@ -35,24 +50,57 @@ public class SessionExpiryWorker : BackgroundService
 
                 var now = DateTime.UtcNow;
 
-                int expiredCount = await db.Sessions
+                // Find all expired active sessions
+                var expiredSessions = await db.Sessions
+                    .AsNoTracking()
                     .Where(s =>
                         s.Status == "Active" &&
                         s.ExpiresAt <= now
                     )
-                    .ExecuteUpdateAsync(setters =>
-                        setters.SetProperty(
-                            s => s.Status,
-                            "Expired"
-                        ),
-                        stoppingToken
+                    .ToListAsync(stoppingToken);
+
+                // Process each expired session
+                foreach (var session in expiredSessions)
+                {
+                    // Atomically update session status
+                    int updated = await db.Sessions
+                        .Where(s =>
+                            s.Id == session.Id &&
+                            s.Status == "Active" &&
+                            s.ExpiresAt <= now
+                        )
+                        .ExecuteUpdateAsync(setters =>
+                            setters.SetProperty(
+                                s => s.Status,
+                                "Expired"
+                            ),
+                            stoppingToken
+                        );
+
+                    // Ignore already processed sessions
+                    if (updated == 0)
+                    {
+                        continue;
+                    }
+
+                    // Add automated audit event
+                    // ActorId 0 represents system activity
+                    _auditQueue.Enqueue(
+                        0,
+                        "SESSION_EXPIRED",
+                        session.Id
                     );
 
-                if (expiredCount > 0)
-                {
+                    // Notify administrator and session owner
+                    await _monitor.SessionChanged(
+                        session.UserId,
+                        session.Id,
+                        "Expired"
+                    );
+
                     _logger.LogInformation(
-                        "{Count} privileged sessions expired.",
-                        expiredCount
+                        "Session {Id} expired.",
+                        session.Id
                     );
                 }
             }
@@ -65,10 +113,11 @@ public class SessionExpiryWorker : BackgroundService
             {
                 _logger.LogError(
                     ex,
-                    "Error while checking expired sessions."
+                    "Session expiry processing failed."
                 );
             }
 
+            // Check for expired sessions every 5 seconds
             try
             {
                 await Task.Delay(
@@ -81,5 +130,9 @@ public class SessionExpiryWorker : BackgroundService
                 break;
             }
         }
+
+        _logger.LogInformation(
+            "Session expiry worker stopped."
+        );
     }
 }

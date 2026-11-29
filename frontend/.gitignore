@@ -1,0 +1,45 @@
+# React dependencies
+node_modules/
+dist/
+.vite/
+
+# ASP.NET Core build files
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+appsettings.Development.json
+appsettings.Local.json
+secrets.json
+*.pfx
+*.pem
+*.key
+
+# IDE files
+.vscode/
+.vs/
+.idea/
+*.user
+*.suo
+
+# Logs
+*.log
+logs/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Test coverage
+coverage/
+TestResults/
+
+# Database backups
+*.bak
+*.dump
