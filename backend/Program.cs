@@ -3,40 +3,83 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
+using MySqlConnector;
 using System.Security.Claims;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// =============================================
-// 1. DATABASE CONFIGURATION
-// =============================================
+// ==========================================
+// 1. LOCAL OR CLOUD DATABASE CONFIGURATION
+// ==========================================
 
-var connectionString =
-    builder.Configuration.GetConnectionString("Pam")
-    ?? throw new InvalidOperationException(
-        "MySQL connection string is missing."
-    );
+string? connectionString =
+    builder.Configuration.GetConnectionString("Pam");
+
+if (string.IsNullOrWhiteSpace(connectionString))
+{
+    var mysqlHost = builder.Configuration["MYSQLHOST"];
+
+    if (string.IsNullOrWhiteSpace(mysqlHost))
+    {
+        throw new InvalidOperationException(
+            "MySQL connection configuration is missing."
+        );
+    }
+
+    var mysql = new MySqlConnectionStringBuilder
+    {
+        Server = mysqlHost,
+
+        Port = uint.Parse(
+            builder.Configuration["MYSQLPORT"] ?? "3306"
+        ),
+
+        Database =
+            builder.Configuration["MYSQLDATABASE"]
+            ?? "railway",
+
+        UserID =
+            builder.Configuration["MYSQLUSER"]
+            ?? throw new InvalidOperationException(
+                "MYSQLUSER missing."
+            ),
+
+        Password =
+            builder.Configuration["MYSQLPASSWORD"]
+            ?? throw new InvalidOperationException(
+                "MYSQLPASSWORD missing."
+            ),
+
+        // Return matched rows for conditional updates
+        UseAffectedRows = false
+    };
+
+    connectionString = mysql.ConnectionString;
+}
 
 builder.Services.AddDbContext<PamDbContext>(options =>
 {
     options.UseMySql(
         connectionString,
-        new MySqlServerVersion(new Version(8, 0, 0))
+        new MySqlServerVersion(
+            new Version(8, 0, 0)
+        )
     );
 });
 
-// =============================================
+// ==========================================
 // 2. PASSWORD HASHING
-// =============================================
+// ==========================================
 
 builder.Services.AddScoped<
     IPasswordHasher<AdUser>,
     PasswordHasher<AdUser>
 >();
 
-// =============================================
+// ==========================================
 // 3. COOKIE AUTHENTICATION
-// =============================================
+// ==========================================
 
 builder.Services.AddAuthentication(
     CookieAuthenticationDefaults.AuthenticationScheme
@@ -56,72 +99,95 @@ builder.Services.AddAuthentication(
         ? CookieSecurePolicy.SameAsRequest
         : CookieSecurePolicy.Always;
 
-    options.ExpireTimeSpan = TimeSpan.FromHours(1);
+    options.ExpireTimeSpan =
+        TimeSpan.FromHours(1);
 
     options.SlidingExpiration = false;
 
-    // Return 401 instead of redirecting to login
     options.Events.OnRedirectToLogin = context =>
     {
-        context.Response.StatusCode =
-            StatusCodes.Status401Unauthorized;
+        context.Response.StatusCode = 401;
 
         return Task.CompletedTask;
     };
 
-    // Return 403 instead of redirecting
-    options.Events.OnRedirectToAccessDenied = context =>
+    options.Events.OnRedirectToAccessDenied =
+        context =>
     {
-        context.Response.StatusCode =
-            StatusCodes.Status403Forbidden;
+        context.Response.StatusCode = 403;
 
         return Task.CompletedTask;
     };
 });
 
-// =============================================
+// ==========================================
 // 4. ROLE-BASED AUTHORIZATION
-// =============================================
+// ==========================================
 
 builder.Services.AddAuthorization(options =>
 {
-    options.AddPolicy("SuperAdminOnly", policy =>
-    {
-        policy.RequireRole("SuperAdmin");
-    });
+    options.AddPolicy(
+        "SuperAdminOnly",
+        policy =>
+        {
+            policy.RequireRole("SuperAdmin");
+        }
+    );
 
-    options.AddPolicy("PamUser", policy =>
-    {
-        policy.RequireRole(
-            "Developer",
-            "SuperAdmin"
-        );
-    });
+    options.AddPolicy(
+        "PamUser",
+        policy =>
+        {
+            policy.RequireRole(
+                "Developer",
+                "SuperAdmin"
+            );
+        }
+    );
 });
 
-// =============================================
-// 5. SIGNALR AND BACKGROUND SERVICES
-// =============================================
+// ==========================================
+// 5. LOGIN RATE LIMITING
+// ==========================================
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = 429;
+
+    options.AddFixedWindowLimiter(
+        "login",
+        limiter =>
+        {
+            limiter.PermitLimit = 10;
+
+            limiter.Window =
+                TimeSpan.FromMinutes(1);
+
+            limiter.QueueLimit = 0;
+        }
+    );
+});
+
+// ==========================================
+// 6. SIGNALR AND BACKGROUND SERVICES
+// ==========================================
 
 builder.Services.AddSignalR();
 
-// Shared thread-safe audit queue
 builder.Services.AddSingleton<AuditQueue>();
 
-// Centralized SignalR notifications
 builder.Services.AddSingleton<MonitoringEvents>();
 
-// Background audit processing
 builder.Services.AddHostedService<AuditWorker>();
 
-// Automatic privileged session expiry
-builder.Services.AddHostedService<SessionExpiryWorker>();
+builder.Services
+    .AddHostedService<SessionExpiryWorker>();
 
 var app = builder.Build();
 
-// =============================================
-// 6. DATABASE INITIALIZATION
-// =============================================
+// ==========================================
+// 7. DATABASE INITIALIZATION
+// ==========================================
 
 using (var scope = app.Services.CreateScope())
 {
@@ -130,7 +196,13 @@ using (var scope = app.Services.CreateScope())
 
     await db.Database.EnsureCreatedAsync();
 
-    if (app.Environment.IsDevelopment())
+    bool seedEnabled =
+        app.Environment.IsDevelopment()
+        || app.Configuration.GetValue<bool>(
+            "Demo:SeedEnabled"
+        );
+
+    if (seedEnabled)
     {
         await UserSeeder.SeedAsync(
             db,
@@ -139,9 +211,26 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
-// =============================================
-// 7. CSRF PROTECTION
-// =============================================
+// ==========================================
+// 8. SERVE REACT FRONTEND
+// ==========================================
+
+if (Directory.Exists(
+    Path.Combine(
+        app.Environment.ContentRootPath,
+        "wwwroot"
+    )))
+{
+    app.UseDefaultFiles();
+
+    app.UseStaticFiles();
+}
+
+app.UseRouting();
+
+// ==========================================
+// 9. CSRF AND ORIGIN VALIDATION
+// ==========================================
 
 app.Use(async (context, next) =>
 {
@@ -153,37 +242,71 @@ app.Use(async (context, next) =>
         HttpMethods.IsPatch(method) ||
         HttpMethods.IsDelete(method);
 
-    if (
-        context.Request.Path.StartsWithSegments("/api")
-        && changesData
-        && context.Request.Headers["X-PAM-Request"] != "1"
-    )
+    bool apiRequest =
+        context.Request.Path.StartsWithSegments(
+            "/api"
+        );
+
+    bool hubRequest =
+        context.Request.Path.StartsWithSegments(
+            "/hubs"
+        );
+
+    if (apiRequest &&
+        changesData &&
+        context.Request.Headers["X-PAM-Request"] != "1")
     {
-        context.Response.StatusCode =
-            StatusCodes.Status400BadRequest;
+        context.Response.StatusCode = 400;
 
         await context.Response.WriteAsJsonAsync(new
         {
-            message = "Required security header is missing."
+            message =
+                "Required security header is missing."
         });
 
         return;
     }
 
+    // Validate browser origins in cloud deployment
+    if (!app.Environment.IsDevelopment() &&
+        ((apiRequest && changesData) || hubRequest))
+    {
+        string origin =
+            context.Request.Headers["Origin"]
+                .ToString();
+
+        string? allowedOrigin =
+            app.Configuration["PublicOrigin"];
+
+        if (!string.IsNullOrEmpty(origin) &&
+            !string.Equals(
+                origin.TrimEnd('/'),
+                allowedOrigin?.TrimEnd('/'),
+                StringComparison.OrdinalIgnoreCase
+            ))
+        {
+            context.Response.StatusCode = 403;
+
+            return;
+        }
+    }
+
     await next();
 });
 
-// =============================================
-// 8. AUTHENTICATION AND AUTHORIZATION
-// =============================================
+// ==========================================
+// 10. SECURITY MIDDLEWARE
+// ==========================================
 
 app.UseAuthentication();
 
 app.UseAuthorization();
 
-// =============================================
-// 9. DEFAULT API
-// =============================================
+app.UseRateLimiter();
+
+// ==========================================
+// 11. DEFAULT ENDPOINT
+// ==========================================
 
 app.MapGet("/", () => new
 {
@@ -194,9 +317,9 @@ app.MapGet("/", () => new
     version = "1.0.0"
 });
 
-// =============================================
-// 10. DATABASE HEALTH CHECK
-// =============================================
+// ==========================================
+// 12. DATABASE HEALTH CHECK
+// ==========================================
 
 app.MapGet("/api/health", async (
     PamDbContext db) =>
@@ -204,19 +327,23 @@ app.MapGet("/api/health", async (
     bool connected =
         await db.Database.CanConnectAsync();
 
-    return Results.Ok(new
-    {
-        project = "IrajeGuard PAM",
+    return Results.Json(
+        new
+        {
+            project = "IrajeGuard PAM",
 
-        database = connected
-            ? "Connected"
-            : "Disconnected"
-    });
+            database = connected
+                ? "Connected"
+                : "Disconnected"
+        },
+
+        statusCode: connected ? 200 : 503
+    );
 });
 
-// =============================================
-// 11. LOGIN API
-// =============================================
+// ==========================================
+// 13. LOGIN API
+// ==========================================
 
 app.MapPost("/api/login", async (
     LoginRequest request,
@@ -225,55 +352,57 @@ app.MapPost("/api/login", async (
     HttpContext context,
     AuditQueue auditQueue) =>
 {
-    // Validate credentials
     if (string.IsNullOrWhiteSpace(request.Username)
-        || string.IsNullOrWhiteSpace(request.Password))
+        || string.IsNullOrWhiteSpace(request.Password)
+        || request.Username.Length > 100
+        || request.Password.Length > 256)
     {
         return Results.BadRequest(new
         {
             message =
-                "Username and password are required."
+                "Invalid username or password format."
         });
     }
 
     string username =
-        request.Username.Trim().ToLowerInvariant();
+        request.Username.Trim()
+            .ToLowerInvariant();
 
-    // Find user in MySQL
-    var user = await db.Users.FirstOrDefaultAsync(
-        u => u.Username == username
-    );
+    var user = await db.Users
+        .FirstOrDefaultAsync(
+            u => u.Username == username
+        );
 
     if (user == null)
     {
         return Results.Unauthorized();
     }
 
-    // Verify password hash
-    var result = hasher.VerifyHashedPassword(
-        user,
-        user.PasswordHash,
-        request.Password
-    );
+    var result =
+        hasher.VerifyHashedPassword(
+            user,
+            user.PasswordHash,
+            request.Password
+        );
 
-    if (result == PasswordVerificationResult.Failed)
+    if (result ==
+        PasswordVerificationResult.Failed)
     {
         return Results.Unauthorized();
     }
 
-    // Update outdated password hashes
     if (result ==
         PasswordVerificationResult.SuccessRehashNeeded)
     {
-        user.PasswordHash = hasher.HashPassword(
-            user,
-            request.Password
-        );
+        user.PasswordHash =
+            hasher.HashPassword(
+                user,
+                request.Password
+            );
 
         await db.SaveChangesAsync();
     }
 
-    // Generate authentication claims
     var claims = new List<Claim>
     {
         new Claim(
@@ -304,15 +433,19 @@ app.MapPost("/api/login", async (
 
     var identity = new ClaimsIdentity(
         claims,
-        CookieAuthenticationDefaults.AuthenticationScheme
+        CookieAuthenticationDefaults
+            .AuthenticationScheme
     );
 
-    var principal = new ClaimsPrincipal(identity);
+    var principal =
+        new ClaimsPrincipal(identity);
 
-    // Issue secure authentication cookie
     await context.SignInAsync(
-        CookieAuthenticationDefaults.AuthenticationScheme,
+        CookieAuthenticationDefaults
+            .AuthenticationScheme,
+
         principal,
+
         new AuthenticationProperties
         {
             IsPersistent = false,
@@ -321,7 +454,6 @@ app.MapPost("/api/login", async (
         }
     );
 
-    // Asynchronous audit event
     auditQueue.Enqueue(
         user.Id,
         "LOGIN_SUCCESS"
@@ -340,11 +472,12 @@ app.MapPost("/api/login", async (
             user.DistinguishedName
         }
     });
-});
+})
+.RequireRateLimiting("login");
 
-// =============================================
-// 12. CURRENT USER API
-// =============================================
+// ==========================================
+// 14. CURRENT USER API
+// ==========================================
 
 app.MapGet("/api/me", (
     ClaimsPrincipal user) =>
@@ -363,7 +496,9 @@ app.MapGet("/api/me", (
             user.FindFirstValue("displayName"),
 
         role =
-            user.FindFirstValue(ClaimTypes.Role),
+            user.FindFirstValue(
+                ClaimTypes.Role
+            ),
 
         distinguishedName =
             user.FindFirstValue("dn")
@@ -371,16 +506,17 @@ app.MapGet("/api/me", (
 })
 .RequireAuthorization("PamUser");
 
-// =============================================
-// 13. SUPERADMIN VERIFICATION
-// =============================================
+// ==========================================
+// 15. SUPERADMIN VERIFICATION
+// ==========================================
 
 app.MapGet("/api/admin/check", (
     ClaimsPrincipal user) =>
 {
     return Results.Ok(new
     {
-        message = "SuperAdmin access granted",
+        message =
+            "SuperAdmin access granted",
 
         username = user.Identity?.Name,
 
@@ -389,9 +525,9 @@ app.MapGet("/api/admin/check", (
 })
 .RequireAuthorization("SuperAdminOnly");
 
-// =============================================
-// 14. LOGOUT API
-// =============================================
+// ==========================================
+// 16. LOGOUT API
+// ==========================================
 
 app.MapPost("/api/logout", async (
     HttpContext context,
@@ -403,12 +539,11 @@ app.MapPost("/api/logout", async (
         )!
     );
 
-    // Remove authentication cookie
     await context.SignOutAsync(
-        CookieAuthenticationDefaults.AuthenticationScheme
+        CookieAuthenticationDefaults
+            .AuthenticationScheme
     );
 
-    // Record logout asynchronously
     auditQueue.Enqueue(
         userId,
         "LOGOUT"
@@ -421,9 +556,9 @@ app.MapPost("/api/logout", async (
 })
 .RequireAuthorization("PamUser");
 
-// =============================================
-// 15. REGISTER ALL API ENDPOINTS
-// =============================================
+// ==========================================
+// 17. REGISTER APPLICATION ENDPOINTS
+// ==========================================
 
 app.MapSessionEndpoints();
 
@@ -431,20 +566,21 @@ app.MapCommandEndpoints();
 
 app.MapAuditEndpoints();
 
-// =============================================
-// 16. REGISTER SIGNALR HUB
-// =============================================
+// ==========================================
+// 18. REGISTER SIGNALR HUB
+// ==========================================
 
 app.MapHub<MonitoringHub>(
     "/hubs/monitor",
     options =>
     {
-        options.CloseOnAuthenticationExpiration = true;
+        options.CloseOnAuthenticationExpiration =
+            true;
     }
 );
 
-// =============================================
-// 17. START APPLICATION
-// =============================================
+// ==========================================
+// 19. START APPLICATION
+// ==========================================
 
 app.Run();

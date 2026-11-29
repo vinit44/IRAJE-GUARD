@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("IrajeGuard.Api")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+8eecbf702bfd6e6033f0d92b6c4e319571e05235")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+39f65cec7df74b102adf348b04b5f9a109876b19")]
 [assembly: System.Reflection.AssemblyProductAttribute("IrajeGuard.Api")]
 [assembly: System.Reflection.AssemblyTitleAttribute("IrajeGuard.Api")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
